@@ -103,9 +103,13 @@ function setupTriggers() {
   // 清除本專案舊的觸發器，避免重複
   ScriptApp.getProjectTriggers().forEach(t => ScriptApp.deleteTrigger(t));
 
-  // 台股：台北 14:30（13:30 收盤後 1 小時）
-  ScriptApp.newTrigger('triggerTW')
-    .timeBased().atHour(14).nearMinute(30).everyDays(1).create();
+  // 台股：台北每天 3 次（15:05 / 16:05 / 17:05）
+  // 14:30 時 FinMind 常還沒更新當日股價，會重跑前一天、甚至整天漏掉（2026-11-03、12-01）。
+  // 改成收盤後分三次跑：第一次抓不到當日資料，後兩次會補上；重複跑同一天只會覆蓋，不會重複。
+  [15, 16, 17].forEach(h =>
+    ScriptApp.newTrigger('triggerTW')
+      .timeBased().atHour(h).nearMinute(5).everyDays(1).create()
+  );
 
   // 美股：台北 06:00（美股 05:00 收盤後 1 小時，含夏令時間緩衝）
   ScriptApp.newTrigger('triggerUS')
@@ -117,7 +121,7 @@ function setupTriggers() {
   ScriptApp.newTrigger('triggerMonthlyUS')
     .timeBased().onMonthDay(1).atHour(9).nearMinute(30).create();
 
-  Logger.log('✅ 觸發器已建立：台股 14:30、美股 06:00、每月 1 日 09:00/09:30（台北時間）');
+  Logger.log('✅ 觸發器已建立：台股 15:05/16:05/17:05、美股 06:00、每月 1 日 09:00/09:30（台北時間）');
   ScriptApp.getProjectTriggers().forEach(t =>
     Logger.log(`  - ${t.getHandlerFunction()}`)
   );
