@@ -17,6 +17,12 @@ on:
         default: 'false'
         type: boolean
 
+# 同一時間只跑一個台股 DB 寫入任務（每日 / 補資料共用），避免兩個 run 同時下載、各自上傳
+# db-backup，後上傳的蓋掉先上傳的。排隊等候，不取消進行中的 run。
+concurrency:
+  group: tw-db-write
+  cancel-in-progress: false
+
 jobs:
   daily-task:
     runs-on: ubuntu-latest
