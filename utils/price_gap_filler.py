@@ -24,6 +24,7 @@ def fill_price_gaps(
     yf_alt_suffix: str | None = None,
     max_stocks: int = 200,
     skip_no_trade: bool = False,
+    raw_prices: bool = False,
 ) -> int:
     """
     偵測並補齊股價缺漏
@@ -37,6 +38,8 @@ def fill_price_gaps(
         max_stocks: 最多補幾檔（避免太久）
         skip_no_trade: True 時成交量 0 的停牌補值不寫入，改記為無成交日，
             且已知無成交日不再當成缺漏（台股用）
+        raw_prices: True 時抓未調整價（auto_adjust=False），避免補過去日期時
+            混進除權息調整後價格（台股用）
 
     Returns:
         補齊的總筆數
@@ -154,6 +157,7 @@ def fill_price_gaps(
                 actual_suffix,
                 actual_alt,
                 skip_no_trade,
+                raw_prices,
             )
             if filled > 0:
                 total_filled += filled
@@ -176,6 +180,7 @@ def _download_and_insert(
     yf_suffix: str,
     yf_alt_suffix: str | None,
     skip_no_trade: bool = False,
+    raw_prices: bool = False,
 ) -> int:
     """下載缺漏日期的股價並寫入 DB"""
     start = datetime.strptime(missing_dates[0], "%Y-%m-%d").date()
@@ -186,12 +191,12 @@ def _download_and_insert(
 
     ticker_str = f"{stock_id}{yf_suffix}"
     ticker = yf.Ticker(ticker_str)
-    hist = ticker.history(start=start, end=end)
+    hist = ticker.history(start=start, end=end, auto_adjust=not raw_prices)
 
     if hist.empty and yf_alt_suffix:
         ticker_str = f"{stock_id}{yf_alt_suffix}"
         ticker = yf.Ticker(ticker_str)
-        hist = ticker.history(start=start, end=end)
+        hist = ticker.history(start=start, end=end, auto_adjust=not raw_prices)
 
     if hist.empty:
         return 0
