@@ -13,6 +13,8 @@ import pandas as pd
 import yfinance as yf
 from loguru import logger
 
+from utils.no_trade import load_no_trade_dates, record_no_trade
+
 
 def fill_price_gaps(
     db_path: str,
@@ -21,6 +23,7 @@ def fill_price_gaps(
     yf_suffix: str = "",
     yf_alt_suffix: str | None = None,
     max_stocks: int = 200,
+    skip_no_trade: bool = False,
 ) -> int:
     """
     偵測並補齊股價缺漏
@@ -32,6 +35,8 @@ def fill_price_gaps(
         yf_suffix: yfinance ticker 後綴 (.TW / 空字串)
         yf_alt_suffix: yfinance 備選後綴 (.TWO / None)
         max_stocks: 最多補幾檔（避免太久）
+        skip_no_trade: True 時成交量 0 的停牌補值不寫入，改記為無成交日，
+            且已知無成交日不再當成缺漏（台股用）
 
     Returns:
         補齊的總筆數
@@ -78,6 +83,8 @@ def fill_price_gaps(
         ]
     logger.info(f"檢查股票數: {len(all_stocks)} 檔")
 
+    no_trade = load_no_trade_dates(conn) if skip_no_trade else {}
+
     # 逐股檢查缺日
     stocks_with_gaps = []
     for stock_id in all_stocks:
@@ -93,7 +100,7 @@ def fill_price_gaps(
         first = stock_dates[0]
         last = stock_dates[-1]
         expected = {d for d in ref_set if first <= d <= last}
-        missing = sorted(expected - set(stock_dates))
+        missing = sorted(expected - set(stock_dates) - no_trade.get(stock_id, set()))
 
         if missing:
             stocks_with_gaps.append((stock_id, missing))
@@ -146,6 +153,7 @@ def fill_price_gaps(
                 price_table,
                 actual_suffix,
                 actual_alt,
+                skip_no_trade,
             )
             if filled > 0:
                 total_filled += filled
@@ -167,6 +175,7 @@ def _download_and_insert(
     price_table: str,
     yf_suffix: str,
     yf_alt_suffix: str | None,
+    skip_no_trade: bool = False,
 ) -> int:
     """下載缺漏日期的股價並寫入 DB"""
     start = datetime.strptime(missing_dates[0], "%Y-%m-%d").date()
@@ -204,6 +213,11 @@ def _download_and_insert(
         ).fetchone()
 
         if existing:
+            continue
+
+        if skip_no_trade and not (row["Volume"] > 0):
+            # 停牌/無成交：yfinance 補的假資料，不寫入，記為無成交日
+            record_no_trade(conn, stock_id, row["date_str"])
             continue
 
         conn.execute(
