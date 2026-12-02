@@ -1,5 +1,8 @@
-# 台股指定日期補跑（股價 + 大盤 + 篩選），一次下載 DB、依序補完、一次上傳
-# 用途：每日任務漏跑某天（例如 FinMind 尚未更新而跳過）時，補齊該日資料並重算之後各日的篩選結果
+# 台股指定日期補跑，一次下載 DB、依序補完、一次上傳
+# - recompute_only=true（預設）：只用 DB 現有股價重算篩選，不重抓股價
+# - recompute_only=false：重抓股價 + 大盤 + 篩選（main.py daily <日期>）
+#   ⚠️ 只用在「DB 完全沒有該日股價」的日期，且越近越好：yfinance 回傳的是還原後價格，
+#   之後有減資/除權息的股票會被寫成另一套價位（2026-12-02 補 11/04~11/30 時寫壞 18 檔）
 name: TW Backfill Dates
 
 on:
@@ -8,6 +11,11 @@ on:
       dates:
         description: '要補跑的交易日，空白分隔，請由舊到新（例：2026-11-03 2026-11-04）'
         required: true
+      recompute_only:
+        description: '只重算篩選、不重抓股價（建議）'
+        required: false
+        default: true
+        type: boolean
 
 concurrency:
   group: tw-db-write
@@ -45,7 +53,15 @@ jobs:
           gunzip -c /tmp/zf_trend_full.db.gz > data/zf_trend.db
           python3 -c "import sqlite3,sys; n=sqlite3.connect('data/zf_trend.db').execute('SELECT COUNT(*) FROM daily_price').fetchone()[0]; print('daily_price rows', n); sys.exit(0 if n>0 else 1)"
 
-      - name: Run daily task for each date
+      - name: Recompute filters only (no price refetch)
+        if: ${{ github.event.inputs.recompute_only == 'true' }}
+        env:
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+          DATES: ${{ github.event.inputs.dates }}
+        run: python scripts/recompute_tw_filters.py $DATES
+
+      - name: Run daily task for each date (refetch prices)
+        if: ${{ github.event.inputs.recompute_only != 'true' }}
         env:
           FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
           DATES: ${{ github.event.inputs.dates }}
