@@ -19,6 +19,7 @@ from utils.split_detector import SplitDetector
 from utils.daily_verifier import DailyVerifier
 from utils.objective_verifier import ObjectiveVerifier
 from utils.price_gap_filler import fill_price_gaps
+from utils.no_trade import filter_no_trade_rows
 
 # 資料源回報的「最新交易日」與交易日曆最近交易日的最大容許落差（日曆天）。
 # 超過就判定資料源給了過期/異常資料，不予採信（2026-07-14 FinMind 曾回 6/30）。
@@ -199,6 +200,7 @@ class DailyTask:
                     ref_stock="2330",
                     yf_suffix=".TW",
                     yf_alt_suffix=".TWO",
+                    skip_no_trade=True,
                 )
                 result["gap_filled"] = gap_filled
             except Exception as e:
@@ -279,6 +281,13 @@ class DailyTask:
             market_types=market_types
         )
 
+        if price_df.empty:
+            return 0
+
+        # 停牌/無成交過濾：yfinance 會在停牌日補一筆「沿用某價格、成交量 0」的假資料
+        # （例：3714 停牌 7 天被補成 104.6），會拉歪均線與新高。這類資料不寫入，
+        # 並記到 price_no_trade，讓補漏步驟不要一直回頭重抓同一天。
+        price_df = filter_no_trade_rows(self.db.db_path, price_df)
         if price_df.empty:
             return 0
 
