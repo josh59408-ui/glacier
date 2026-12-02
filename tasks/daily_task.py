@@ -201,6 +201,7 @@ class DailyTask:
                     yf_suffix=".TW",
                     yf_alt_suffix=".TWO",
                     skip_no_trade=True,
+                    raw_prices=True,
                 )
                 result["gap_filled"] = gap_filled
             except Exception as e:
