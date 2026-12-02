@@ -382,11 +382,7 @@ class YFinanceClient:
                         end=(end_date + timedelta(days=1)).strftime("%Y-%m-%d"),
                         progress=False,
                         group_by="ticker",
-                        # 用未調整價（Close 欄）：資料庫存的是每天當下的實際價格，
-                        # 調整後價格在回頭抓過去日期時會因之後的除權息而變動，
-                        # 混進歷史會讓均線、漲幅接不起來。
-                        # 注意：Yahoo 的未調整價仍會把「減資」當分割調整，無法避免。
-                        auto_adjust=False,
+                        auto_adjust=True,  # 使用調整後收盤價（考慮除權息）
                         threads=True,
                     )
 
