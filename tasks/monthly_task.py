@@ -8,6 +8,7 @@ from typing import Optional
 from loguru import logger
 
 from api.hybrid_client import HybridClient
+from api.yfinance_client import YFinanceClient
 from data.sqlite_database import SQLiteDatabase
 from exporters.google_sheet import GoogleSheetExporter
 
@@ -58,11 +59,17 @@ class MonthlyTask:
 
         try:
             # Step 1: 取得股票清單
-            stock_df = self.client.get_stock_info()
+            # 產業別一律用證交所 ISIN 清單（上市 strMode=2、上櫃 strMode=4）的官方產業別，
+            # 單一層級（例：半導體業、光電業、金融保險業）。不再用 FinMind 的多重產業標籤
+            # （電子工業 + 半導體業 兩層），兩個網站的產業標籤才會一致。
+            stock_df = YFinanceClient().get_stock_info()
 
-            if stock_df.empty:
-                result["errors"].append("無法取得股票清單")
+            if stock_df.empty or len(stock_df) < HybridClient.MIN_STOCK_COUNT:
+                # 抓不到或不完整就不更新，保留現有產業別（不退回 FinMind，避免兩套標籤混用）
+                result["errors"].append(f"證交所股票清單取得失敗或不完整（{len(stock_df)} 檔），本月不更新")
                 return result
+            stock_df = stock_df.copy()
+            stock_df["industry_category2"] = None  # 單一層級，清掉舊的第二產業
 
             result["stock_count"] = len(stock_df)
 
@@ -96,7 +103,7 @@ class MonthlyTask:
                 "stock_name": row["stock_name"],
                 "company_name": row["stock_name"],
                 "industry_category": row.get("industry_category", "-"),
-                "industry_category2": row.get("industry_category2", "-"),
+                "industry_category2": row.get("industry_category2") or "-",
                 "product_mix": "-",
             }
             for row in records
