@@ -2,13 +2,15 @@
 每日任務
 使用 HybridClient (FinMind + yfinance) + SQLite 架構
 """
-from datetime import date, timedelta
+import sqlite3
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 import pandas as pd
 from loguru import logger
 
 from api.hybrid_client import HybridClient
+from data.models import FilterResult
 from data.sqlite_database import SQLiteDatabase
 from calculators.vcp_filter import VCPFilter, calculate_market_return
 from calculators.sanxian_filter import SanxianFilter
@@ -20,12 +22,14 @@ from utils.daily_verifier import DailyVerifier
 from utils.objective_verifier import ObjectiveVerifier
 from utils.price_gap_filler import fill_price_gaps
 from utils.no_trade import filter_no_trade_rows
+from utils.price_merge import changed_rows, merge_with_existing
 from utils.capital_reduction import apply_new_reductions
 
 # 資料源回報的「最新交易日」與交易日曆最近交易日的最大容許落差（日曆天）。
 # 超過就判定資料源給了過期/異常資料，不予採信（2026-07-14 FinMind 曾回 6/30）。
 # 抓 5 天：足以涵蓋連假（資料源正常落後），又能擋掉「倒退兩週」這種明顯異常。
 MAX_SOURCE_LAG_DAYS = 5
+TAIPEI = timezone(timedelta(hours=8))
 
 
 class DailyTask:
@@ -220,6 +224,13 @@ class DailyTask:
             split_count = self._detect_and_refresh_splits(target_date, stock_info)
             result["split_refreshed_count"] = split_count
 
+            # Step 3.5: 校正前一個交易日（Yahoo 隔天的歷史資料開高低收較準），
+            # 有變動就重算前一天的清單，讓之後每天下午的清單都用校正過的歷史
+            try:
+                result["prev_day_corrected"] = self._correct_previous_day(target_date, stock_info)
+            except Exception as e:
+                logger.warning(f"前一交易日校正失敗（不影響今天的篩選，下次執行會再校正）: {e}")
+
             # Step 4: 取得並儲存大盤指數
             market_count = self._fetch_and_save_market_index(target_date)
             if market_count == 0:
@@ -293,6 +304,16 @@ class DailyTask:
         if price_df.empty:
             return 0
 
+        # 只寫目標日：當天沒成交的股票，Yahoo 會回傳它前一天的 K 棒（量常只有個位數），
+        # 寫進去會蓋掉前一天正確的資料（前一天由校正步驟處理）
+        day = pd.to_datetime(price_df["date"]).dt.date
+        stray = int((day != target_date).sum())
+        if stray:
+            logger.info(f"Yahoo 回傳 {stray} 筆非 {target_date} 的資料（當天沒成交的股票），不寫入")
+            price_df = price_df[day == target_date]
+        if price_df.empty:
+            return 0
+
         # 停牌/無成交過濾：yfinance 會在停牌日補一筆「沿用某價格、成交量 0」的假資料
         # （例：3714 停牌 7 天被補成 104.6），會拉歪均線與新高。這類資料不寫入，
         # 並記到 price_no_trade，讓補漏步驟不要一直回頭重抓同一天。
@@ -300,9 +321,106 @@ class DailyTask:
         if price_df.empty:
             return 0
 
+        # 同一天已經有資料（同日第二次執行、或回頭重抓前一天）：
+        # 開高低收用新抓的，成交量取較大者；回頭重抓過去日期時，收盤價不同（價格基準改變）的不覆蓋
+        protect_close = target_date < datetime.now(TAIPEI).date()
+        price_df = merge_with_existing(self.db.db_path, price_df, protect_close=protect_close)
+        if price_df.empty:
+            return 0
+
         # 儲存至資料庫
         count = self.db.upsert_daily_price(price_df)
         return count
+
+    def _correct_previous_day(self, target_date: date, stock_info: dict) -> int:
+        """重抓 target_date 的前一個交易日並校正，有變動就重算那天的篩選結果
+
+        - 只更新資料庫已有的股票（缺漏交給補漏步驟、停牌日不寫入）
+        - 開高低收用重抓值；成交量取較大者；收盤價不同（除權息/減資換算）的整筆不動
+
+        Returns:
+            校正的股票數
+        """
+        prev = TradingCalendar.get_previous_trading_day(target_date)
+        if not prev or prev >= target_date:
+            return 0
+
+        # 每個日期只校正一次（同一天第二、三次執行不再重抓）
+        conn = sqlite3.connect(self.db.db_path)
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS price_corrected (date TEXT PRIMARY KEY, corrected_at TEXT, changed INTEGER)"
+            )
+            done = conn.execute("SELECT 1 FROM price_corrected WHERE date = ?", (prev.isoformat(),)).fetchone()
+        finally:
+            conn.close()
+        if done:
+            logger.info(f"前一交易日 {prev} 已校正過，跳過")
+            return 0
+
+        existing = self.db.get_daily_prices(prev, prev)
+        if existing.empty:
+            logger.info(f"前一交易日 {prev} 無資料，跳過校正")
+            return 0
+
+        logger.info(f"校正前一交易日 {prev}：重抓 {len(existing)} 檔...")
+        price_df = self.client.get_stock_price(
+            start_date=prev,
+            end_date=prev,
+            stock_ids=existing["stock_id"].tolist(),
+            market_types=self.db.get_stock_market_types(),
+        )
+        if price_df.empty:
+            logger.warning(f"前一交易日 {prev} 重抓為空，跳過校正")
+            return 0
+
+        day = pd.to_datetime(price_df["date"]).dt.date
+        vol = pd.to_numeric(price_df["volume"], errors="coerce").fillna(0)
+        price_df = price_df[(day == prev) & (vol > 0)]
+        # 抓到的太少（例如被 Yahoo 限流）就先不記為已校正，下次執行再重抓
+        complete = len(price_df) >= 0.9 * len(existing)
+        if not complete:
+            logger.warning(f"前一交易日 {prev} 只重抓到 {len(price_df)}/{len(existing)} 檔，下次執行會再校正")
+        merged = merge_with_existing(self.db.db_path, price_df, protect_close=True)
+        changed = changed_rows(self.db.db_path, merged)
+        conn = sqlite3.connect(self.db.db_path)
+        try:
+            if complete:
+                conn.execute(
+                    "INSERT OR REPLACE INTO price_corrected VALUES (?, ?, ?)",
+                    (prev.isoformat(), datetime.now(TAIPEI).strftime("%Y-%m-%d %H:%M:%S"), len(changed)),
+                )
+                conn.commit()
+        finally:
+            conn.close()
+        if changed.empty:
+            logger.info(f"前一交易日 {prev} 校正完成：沒有變動")
+            return 0
+
+        self.db.upsert_daily_price(changed)
+        ids = changed["stock_id"].tolist()
+        logger.info(
+            f"前一交易日 {prev} 校正 {len(ids)} 檔: {', '.join(ids[:20])}{' ...' if len(ids) > 20 else ''}"
+            f"，重算 {prev} 的清單"
+        )
+        before = self._filter_signature(prev)
+        self._run_filters(prev, prepare_verification=False)
+        after = self._filter_signature(prev)
+        added, removed = sorted(after - before), sorted(before - after)
+        if added or removed:
+            logger.info(f"{prev} 清單因校正變動：新增 {added}，移除 {removed}")
+        else:
+            logger.info(f"{prev} 清單未因校正而變動")
+        return len(ids)
+
+    def _filter_signature(self, d: date) -> set:
+        """某日清單的比較用摘要：(類型, 股票, 強勢, 新高)"""
+        with self.db.get_session() as s:
+            rows = s.query(
+                FilterResult.filter_type, FilterResult.stock_id,
+                FilterResult.is_strong_list, FilterResult.is_new_high_list,
+            ).filter(FilterResult.filter_date == d).all()
+        return {(t, sid, bool(a), bool(b)) for t, sid, a, b in rows}
 
     def _fetch_and_save_market_index(self, target_date: date) -> int:
         """取得並儲存大盤指數"""
@@ -386,7 +504,7 @@ class DailyTask:
         return len(adjusted_stocks)
 
     def _run_filters(
-        self, target_date: date
+        self, target_date: date, prepare_verification: bool = True
     ) -> tuple[list[dict], list[dict], list[dict], float]:
         """執行篩選
 
@@ -436,6 +554,9 @@ class DailyTask:
         self.db.save_filter_results(vcp_results, "vcp", target_date)
         self.db.save_filter_results(sanxian_results, "sanxian", target_date)
         self.db.save_filter_results(volume_surge_results, "volume_surge", target_date)
+
+        if not prepare_verification:
+            return vcp_results, sanxian_results, volume_surge_results, market_return
 
         # 準備驗證資料
         self._vcp_verification_data = self._prepare_vcp_verification(
