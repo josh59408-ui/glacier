@@ -13,6 +13,7 @@ import pandas as pd
 import yfinance as yf
 from loguru import logger
 
+from utils.capital_reduction import latest_resume_dates
 from utils.no_trade import load_no_trade_dates, record_no_trade
 
 
@@ -84,6 +85,9 @@ def fill_price_gaps(
     logger.info(f"檢查股票數: {len(all_stocks)} 檔")
 
     no_trade = load_no_trade_dates(conn) if skip_no_trade else {}
+    # 台股：減資換算過的股票，不補減資恢復買賣日之前的缺日
+    # （Yahoo 的減資前價位是另一套基準，補進來會和已換算的價格混在一起）
+    reduction_cutoff = latest_resume_dates(conn) if skip_no_trade else {}
 
     # 逐股檢查缺日
     stocks_with_gaps = []
@@ -101,6 +105,9 @@ def fill_price_gaps(
         last = stock_dates[-1]
         expected = {d for d in ref_set if first <= d <= last}
         missing = sorted(expected - set(stock_dates) - no_trade.get(stock_id, set()))
+        cutoff = reduction_cutoff.get(stock_id)
+        if cutoff:
+            missing = [d for d in missing if d >= cutoff]
 
         if missing:
             stocks_with_gaps.append((stock_id, missing))
