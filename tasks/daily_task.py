@@ -20,6 +20,7 @@ from utils.daily_verifier import DailyVerifier
 from utils.objective_verifier import ObjectiveVerifier
 from utils.price_gap_filler import fill_price_gaps
 from utils.no_trade import filter_no_trade_rows
+from utils.capital_reduction import apply_new_reductions
 
 # 資料源回報的「最新交易日」與交易日曆最近交易日的最大容許落差（日曆天）。
 # 超過就判定資料源給了過期/異常資料，不予採信（2026-07-14 FinMind 曾回 6/30）。
@@ -191,6 +192,14 @@ class DailyTask:
                     result["errors"].append("無股價資料（可能非交易日）")
                     logger.warning("無股價資料，任務結束")
                     return result
+
+            # Step 2.4: 減資換算（官方恢復買賣參考價 ÷ 減資前收盤價）
+            # 放在補漏之前：補漏會避開減資前的日期，避免 Yahoo 另一套價位混進來
+            try:
+                applied = apply_new_reductions(self.db.db_path, target_date)
+                result["reductions_applied"] = [e["stock_id"] for e in applied]
+            except Exception as e:
+                logger.warning(f"減資檢查失敗（不影響後續流程，明天會再補套用）: {e}")
 
             # Step 2.5: 補齊歷史缺漏股價（在篩選前修好）
             try:
