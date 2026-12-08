@@ -172,10 +172,22 @@ def query_secondary_industry(db_path, table, col):
     out = {}
     for sid, v in conn.execute(f"SELECT stock_id, {col} FROM {table}"):
         v = (v or "").strip()
-        if v and v != "-":
+        if v and v not in ("-", "None"):
             out[sid] = v
     conn.close()
     return out
+
+
+def query_current_labels(db_path, table, col):
+    """讀取股票主檔目前的產業別（台股 industry_category / 美股 sector）
+
+    產業欄以「目前」的主檔為準，而不是每筆篩選結果當時存的產業別，
+    這樣主檔更新後（每月證交所清單、美股補抓產業），整個網站的標籤一起更新。
+
+    Returns:
+        { stock_id: 產業別 }  只含有值的股
+    """
+    return query_secondary_industry(db_path, table, col)
 
 
 def query_custom_overrides(db_path, table):
@@ -223,8 +235,11 @@ def main():
             tw_stock_types[row[0]] = row[1]
         tw_conn.close()
 
-    # 第二產業（台股 industry_category2 / 美股 industry），讓產業欄顯示兩級
-    tw_ind2 = query_secondary_industry(tw_db, "stock_info", "industry_category2")
+    # 產業別以目前主檔為準：台股用證交所單一層級產業別（不顯示第二層），
+    # 美股顯示 sector · industry 兩級
+    tw_ind1 = query_current_labels(tw_db, "stock_info", "industry_category")
+    us_ind1 = query_current_labels(us_db, "us_stock_info", "sector")
+    tw_ind2 = {}
     us_ind2 = query_secondary_industry(us_db, "us_stock_info", "industry")
 
     # === 1. 建立股票主檔 ===
@@ -238,8 +253,9 @@ def main():
 
         if sid not in stocks:
             # 產業欄顯示兩級：產業別1 · 產業別2（皆有值時）
+            primary = (tw_ind1 if r["m"] == "tw" else us_ind1).get(sid) or r["i"]
             secondary = (tw_ind2 if r["m"] == "tw" else us_ind2).get(sid, "")
-            parts = [p for p in (r["i"], secondary) if p and p != "-"]
+            parts = [p for p in (primary, secondary) if p and p != "-"]
             industry = " · ".join(parts) if parts else "-"
             info = {"n": r["n"], "m": r["m"], "i": industry}
             # 台股加入 exchange（twse/tpex）給 TradingView 用

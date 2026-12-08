@@ -7,6 +7,11 @@ on:
   # 手動觸發
   workflow_dispatch:
 
+# 和每日任務共用寫入鎖，避免兩個 run 各自上傳 db-backup 互相覆蓋
+concurrency:
+  group: tw-db-write
+  cancel-in-progress: false
+
 jobs:
   monthly-task:
     runs-on: ubuntu-latest
@@ -56,6 +61,11 @@ jobs:
           path: data/
           if_no_artifact_found: warn
         continue-on-error: true
+
+      # 沒拿到現有 DB 就中止，絕不建新 DB 上傳覆蓋 db-backup
+      - name: Verify database
+        run: |
+          python3 -c "import sqlite3,sys; n=sqlite3.connect('data/zf_trend.db').execute('SELECT COUNT(*) FROM daily_price').fetchone()[0]; print('daily_price rows', n); sys.exit(0 if n>1000000 else 1)"
 
       - name: Set up Google credentials
         env:

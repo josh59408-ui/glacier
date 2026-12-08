@@ -82,6 +82,11 @@ class SanxianFilter:
             df = df[df["date"] == latest_date]
             logger.info(f"使用最新日期: {latest_date}")
 
+        # 當天沒有成交（停牌時 Yahoo 補的「沿用前價、成交量 0」假資料）不列入：
+        # 官方當天沒有成交資料，不應出現在清單上
+        if "volume" in df.columns:
+            df = df[pd.to_numeric(df["volume"], errors="coerce").fillna(0) > 0]
+
         if df.empty:
             logger.warning("目標日期無資料")
             return pd.DataFrame()

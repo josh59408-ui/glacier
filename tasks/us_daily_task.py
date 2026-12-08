@@ -8,6 +8,8 @@ from typing import Optional
 import pandas as pd
 from loguru import logger
 
+from utils.us_sector import fill_missing_sectors
+
 from config.us_settings import get_us_client
 from data.us_database import USSQLiteDatabase
 from calculators.us_vcp_filter import USVCPFilter, calculate_us_market_return
@@ -568,14 +570,24 @@ class USDailyTask:
 
         # VCP 篩選
         vcp_df = self.vcp_filter.filter(price_df, market_return, target_date)
-        vcp_results = self._enrich_results(vcp_df, stock_info)
 
         # 三線開花篩選
         sanxian_df = self.sanxian_filter.filter(price_df, target_date)
-        sanxian_results = self._enrich_results(sanxian_df, stock_info)
 
         # 量大強漲篩選（獨立第四類，不比較新舊）
         volume_surge_df = self.volume_surge_filter.filter(price_df, target_date)
+
+        # 今天入選但還沒有產業分類的股票，向 Yahoo 補抓
+        # （每月任務一次查上千檔常被 Yahoo 擋，入選的股票在這裡逐日補齊）
+        listed = set()
+        for d in (vcp_df, sanxian_df, volume_surge_df):
+            if not d.empty and "stock_id" in d.columns:
+                listed |= set(d["stock_id"])
+        if fill_missing_sectors(self.db, sorted(listed), stock_info):
+            stock_info = self.db.get_stock_info_dict()
+
+        vcp_results = self._enrich_results(vcp_df, stock_info)
+        sanxian_results = self._enrich_results(sanxian_df, stock_info)
         volume_surge_results = self._enrich_results(volume_surge_df, stock_info)
 
         # 儲存篩選結果
