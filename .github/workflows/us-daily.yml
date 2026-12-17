@@ -17,6 +17,11 @@ on:
         default: 'false'
         type: boolean
 
+# 同一時間只跑一個美股 DB 寫入任務（每日 / 重算 / 清理共用），避免互相覆蓋上傳
+concurrency:
+  group: us-db-write
+  cancel-in-progress: false
+
 jobs:
   us-daily-task:
     runs-on: ubuntu-latest

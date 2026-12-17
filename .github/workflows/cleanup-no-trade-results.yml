@@ -1,0 +1,79 @@
+# 一次性清理（2026-12-18）：刪除「當天沒有成交卻被列入」的篩選結果，股價資料不動
+#   台股：減資停牌日殘留的 2 筆爆量（4806 9/23、1516 10/15）
+#   美股：成交量 0 不進清單上線前的 VCP／三線開花結果
+# 之後由篩選程式（當天成交量 0 不列入）自動維持，不需再跑
+name: Cleanup No-trade Results
+on:
+  workflow_dispatch:
+    inputs:
+      market:
+        description: 'tw / us / both'
+        required: true
+        default: 'both'
+jobs:
+  tw:
+    if: ${{ inputs.market == 'tw' || inputs.market == 'both' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    concurrency:
+      group: tw-db-write
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download database from Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p data
+          gh release download db-backup -p "zf_trend_full.db.gz" -D /tmp/
+          gunzip -c /tmp/zf_trend_full.db.gz > data/zf_trend.db
+          python3 -c "import sqlite3,sys; n=sqlite3.connect('data/zf_trend.db').execute('SELECT COUNT(*) FROM daily_price').fetchone()[0]; print('daily_price rows', n); sys.exit(0 if n>1000000 else 1)"
+      - name: Cleanup
+        run: python3 scripts/cleanup_no_trade_results.py tw data/zf_trend.db
+      - name: Backup database to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gzip -c data/zf_trend.db > /tmp/zf_trend_full.db.gz
+          gh release upload db-backup /tmp/zf_trend_full.db.gz --clobber
+
+  us:
+    if: ${{ inputs.market == 'us' || inputs.market == 'both' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    concurrency:
+      group: us-db-write
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download US database from Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p data
+          gh release download us-db-backup -p "zf_trend_us.db.gz" -D /tmp/
+          gunzip -c /tmp/zf_trend_us.db.gz > data/zf_trend_us.db
+          python3 -c "import sqlite3,sys; n=sqlite3.connect('data/zf_trend_us.db').execute('SELECT COUNT(*) FROM us_daily_price').fetchone()[0]; print('us_daily_price rows', n); sys.exit(0 if n>1000000 else 1)"
+      - name: Cleanup
+        run: python3 scripts/cleanup_no_trade_results.py us data/zf_trend_us.db
+      - name: Verify
+        run: |
+          python3 - <<'PY'
+          import sqlite3
+          c = sqlite3.connect('data/zf_trend_us.db')
+          v = c.execute("SELECT COUNT(*) FROM us_filter_result WHERE filter_type='vcp'").fetchone()[0]
+          s = c.execute("SELECT COUNT(*) FROM us_filter_result WHERE filter_type='sanxian'").fetchone()[0]
+          print('VCP', v, '三線', s)
+          if v < 300000 or s < 150000:
+              raise SystemExit('❌ 驗證失敗，不上傳')
+          PY
+      - name: Backup US database to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gzip -c data/zf_trend_us.db > /tmp/zf_trend_us.db.gz
+          gh release upload us-db-backup /tmp/zf_trend_us.db.gz --clobber
