@@ -2,6 +2,7 @@
 美股每日任務
 完全獨立於台股，使用獨立的資料庫和設定
 """
+import sqlite3
 from datetime import date, timedelta
 from typing import Optional
 
@@ -22,6 +23,7 @@ from utils.daily_verifier import DailyVerifier
 from utils.objective_verifier import ObjectiveVerifier
 from utils.price_gap_filler import fill_price_gaps
 from utils.internal_split_detector import detect_and_fix_internal_splits
+from utils.price_merge import changed_rows, load_existing, merge_with_existing
 
 # 資料源回報的「最新交易日」與交易日曆最近交易日的最大容許落差（日曆天）。
 # 超過就判定資料源給了過期/異常資料，不予採信（台股 2026-07-14 曾被 FinMind 回 6/30 害到）。
@@ -228,6 +230,12 @@ class USDailyTask:
             if market_count == 0:
                 logger.warning("無美股大盤指數資料，VCP 篩選可能不準確")
 
+            # Step 3.5: 前一交易日有晚到或更新的股價 → 重算前一交易日的清單（比照台股）
+            try:
+                result["prev_day_rerun"] = self._rerun_prev_day_filters(target_date)
+            except Exception as e:
+                logger.warning(f"重算前一交易日清單失敗（不影響今天的篩選）: {e}")
+
             # Step 4: 執行篩選
             vcp_results, sanxian_results, volume_surge_results, market_return = \
                 self._run_filters(target_date)
@@ -319,8 +327,10 @@ class USDailyTask:
         if price_df.empty:
             return 0
 
-        # 儲存第一次結果
-        self.db.upsert_daily_price(price_df)
+        # 儲存第一次結果（前一交易日的資料依校正規則合併，並記下有變動的股票）
+        self._prev_changed = set()
+        self._prev_day = prev_trading_day
+        self._save_prices(price_df, target_date, prev_trading_day)
         today_count = len(price_df[price_df["date"] == target_date])
 
         # 防呆：當日完全沒資料（0 筆）通常是排程在美股開盤前跑、資料尚未產生，
@@ -363,7 +373,7 @@ class USDailyTask:
             )
 
             if not retry_df.empty:
-                self.db.upsert_daily_price(retry_df)
+                self._save_prices(retry_df, target_date, prev_trading_day)
                 retry_count = len(retry_df[retry_df["date"] == target_date])
                 today_count += retry_count
                 # 合併到 price_df 供後續分割偵測用
@@ -390,7 +400,7 @@ class USDailyTask:
                 if pd.notna(row.get("close"))
             }
 
-            # 從 DB 讀取前一交易日的舊收盤價
+            # 從 DB 讀取前一交易日的收盤價
             db_prev_df = self.db.get_daily_prices(
                 prev_trading_day, prev_trading_day
             )
@@ -400,8 +410,83 @@ class USDailyTask:
                     for _, row in db_prev_df.iterrows()
                     if pd.notna(row.get("close_price"))
                 }
+            # 維持既有的分割偵測行為：以往前一日資料是直接覆蓋後才讀，有下載到的股票
+            # DB 值就等於新抓的值。現在收盤價不同的整筆不覆蓋，這裡補回同樣的比對基準，
+            # 分割仍交給方法 2 與內部分割偵測處理
+            self._db_prev_day_prices.update(
+                {s: c for s, c in self._fresh_prev_day_prices.items() if s in self._db_prev_day_prices}
+            )
 
         return today_count
+
+    def _save_prices(self, price_df: pd.DataFrame, target_date: date, prev_day: Optional[date]) -> None:
+        """寫入下載的股價：當天照舊寫入；前一交易日比照台股校正規則
+
+        - 前一交易日：開高低收用新抓的、成交量取較大者、收盤價不同（分割等價格基準改變）的整筆不動
+        - 前一交易日原本沒有、這次才抓到的股票（當天排程時 Yahoo 還沒有資料）直接寫入
+        - 有變動或新寫入的股票記到 self._prev_changed，之後重算前一交易日的清單
+        """
+        if price_df.empty:
+            return
+        day = pd.to_datetime(price_df["date"]).dt.date
+        today_df = price_df[day != prev_day] if prev_day else price_df
+        if not today_df.empty:
+            self.db.upsert_daily_price(today_df)
+        if not prev_day:
+            return
+        prev_df = price_df[day == prev_day]
+        vol = pd.to_numeric(prev_df["volume"], errors="coerce").fillna(0)
+        prev_df = prev_df[vol > 0]
+        if prev_df.empty:
+            return
+        table = "us_daily_price"
+        db_path = self.db.db_path
+        had = set(load_existing(db_path, [prev_day.isoformat()], table)["stock_id"])
+        merged = merge_with_existing(db_path, prev_df, protect_close=True, table=table)
+        if merged.empty:
+            return
+        changed = changed_rows(db_path, merged, table)
+        added = merged[~merged["stock_id"].isin(had)]
+        to_write = pd.concat([changed, added], ignore_index=True)
+        if to_write.empty:
+            return
+        self.db.upsert_daily_price(to_write)
+        self._prev_changed |= set(to_write["stock_id"])
+        logger.info(
+            f"前一交易日 {prev_day} 校正：補進 {len(added)} 檔（當天還沒有資料）、"
+            f"更新 {len(changed)} 檔"
+        )
+
+    def _rerun_prev_day_filters(self, target_date: date) -> Optional[dict]:
+        """前一交易日股價有補進或更新時，重算那天的清單（不寫 Google Sheet）"""
+        prev = getattr(self, "_prev_day", None)
+        changed = getattr(self, "_prev_changed", set())
+        if not prev or prev >= target_date or not changed:
+            return None
+
+        def snap() -> set:
+            conn = sqlite3.connect(self.db.db_path)
+            try:
+                return set(conn.execute(
+                    "SELECT filter_type, stock_id FROM us_filter_result WHERE filter_date = ?",
+                    (prev.isoformat(),),
+                ).fetchall())
+            finally:
+                conn.close()
+
+        logger.info(f"前一交易日 {prev} 有 {len(changed)} 檔股價補進或更新，重算 {prev} 的清單")
+        before = snap()
+        self._run_filters(prev)
+        after = snap()
+        added, removed = sorted(after - before), sorted(before - after)
+        if added or removed:
+            logger.info(
+                f"{prev} 清單因校正變動：新增 {[f'{s}({t})' for t, s in added]}，"
+                f"移除 {[f'{s}({t})' for t, s in removed]}"
+            )
+        else:
+            logger.info(f"{prev} 清單未因校正而變動")
+        return {"date": prev.isoformat(), "added": [list(x) for x in added], "removed": [list(x) for x in removed]}
 
     def _fetch_and_save_market_index(self, target_date: date) -> int:
         """取得並儲存美股大盤指數

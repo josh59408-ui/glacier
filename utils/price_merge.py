@@ -1,5 +1,5 @@
 """
-台股股價「重抓」時與資料庫既有值合併的規則
+股價「重抓」時與資料庫既有值合併的規則（台股 daily_price、美股 us_daily_price 共用）
 
 實測（2026-11-03～12-07，對照證交所/櫃買官方行情，約 4 萬筆）：
 - 當天收盤後抓的 Yahoo 資料：收盤 100% 正確、成交量與官方差 ≤1% 的有 94.8%，
@@ -31,7 +31,7 @@ def _date_str(d) -> str:
     return str(d)[:10]
 
 
-def load_existing(db_path: str, dates: list[str]) -> pd.DataFrame:
+def load_existing(db_path: str, dates: list[str], table: str = "daily_price") -> pd.DataFrame:
     """讀取指定日期已存在的股價（stock_id, date, open/high/low/close, volume）"""
     if not dates:
         return pd.DataFrame()
@@ -41,14 +41,15 @@ def load_existing(db_path: str, dates: list[str]) -> pd.DataFrame:
         return pd.read_sql(
             "SELECT stock_id, date, open_price AS old_open, high_price AS old_high, "
             "low_price AS old_low, close_price AS old_close, volume AS old_volume "
-            f"FROM daily_price WHERE date IN ({q})",
+            f"FROM {table} WHERE date IN ({q})",
             conn, params=dates,
         )
     finally:
         conn.close()
 
 
-def merge_with_existing(db_path: str, price_df: pd.DataFrame, protect_close: bool) -> pd.DataFrame:
+def merge_with_existing(db_path: str, price_df: pd.DataFrame, protect_close: bool,
+                        table: str = "daily_price") -> pd.DataFrame:
     """把新抓的股價和資料庫既有值合併，回傳要寫入的資料。
 
     Args:
@@ -59,7 +60,7 @@ def merge_with_existing(db_path: str, price_df: pd.DataFrame, protect_close: boo
         return price_df
     df = price_df.copy()
     df["_d"] = df["date"].map(_date_str)
-    old = load_existing(db_path, sorted(df["_d"].unique()))
+    old = load_existing(db_path, sorted(df["_d"].unique()), table)
     if old.empty:
         return df.drop(columns="_d")
 
@@ -88,13 +89,13 @@ def merge_with_existing(db_path: str, price_df: pd.DataFrame, protect_close: boo
     return df.drop(columns=["_d", "old_close", "old_volume"])
 
 
-def changed_rows(db_path: str, merged_df: pd.DataFrame) -> pd.DataFrame:
+def changed_rows(db_path: str, merged_df: pd.DataFrame, table: str = "daily_price") -> pd.DataFrame:
     """只留下和資料庫既有值不同的列（開高低收或成交量有變）；沒有既有值的列不算"""
     if merged_df.empty:
         return merged_df
     df = merged_df.copy()
     df["_d"] = df["date"].map(_date_str)
-    old = load_existing(db_path, sorted(df["_d"].unique())).rename(columns={"date": "_d"})
+    old = load_existing(db_path, sorted(df["_d"].unique()), table).rename(columns={"date": "_d"})
     if old.empty:
         return df.iloc[0:0].drop(columns="_d")
     old["_d"] = old["_d"].map(_date_str)
