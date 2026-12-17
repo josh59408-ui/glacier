@@ -84,10 +84,12 @@ def fill_price_gaps(
         ]
     logger.info(f"檢查股票數: {len(all_stocks)} 檔")
 
-    no_trade = load_no_trade_dates(conn) if skip_no_trade else {}
+    is_us = "us_" in price_table
+    no_trade_table = "us_price_no_trade" if is_us else "price_no_trade"
+    no_trade = load_no_trade_dates(conn, no_trade_table) if skip_no_trade else {}
     # 台股：減資換算過的股票，不補減資恢復買賣日之前的缺日
     # （Yahoo 的減資前價位是另一套基準，補進來會和已換算的價格混在一起）
-    reduction_cutoff = latest_resume_dates(conn) if skip_no_trade else {}
+    reduction_cutoff = latest_resume_dates(conn) if skip_no_trade and not is_us else {}
 
     # 逐股檢查缺日
     stocks_with_gaps = []
@@ -224,7 +226,8 @@ def _download_and_insert(
 
         if skip_no_trade and not (row["Volume"] > 0):
             # 停牌/無成交：yfinance 補的假資料，不寫入，記為無成交日
-            record_no_trade(conn, stock_id, row["date_str"])
+            record_no_trade(conn, stock_id, row["date_str"],
+                            "us_price_no_trade" if "us_" in price_table else "price_no_trade")
             continue
 
         conn.execute(

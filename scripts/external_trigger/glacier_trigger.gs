@@ -24,7 +24,7 @@ function triggerTW() {
   dispatchWorkflow('daily.yml', '台股');
 }
 
-/** 美股：台北 週二~週六 早上觸發（對應美股前一交易日收盤） */
+/** 美股：台北 週二~週六 10:00 觸發（對應美股前一交易日收盤） */
 function triggerUS() {
   const day = new Date().getDay();
   if (day === 0 || day === 1) {
@@ -111,9 +111,9 @@ function setupTriggers() {
       .timeBased().atHour(h).nearMinute(5).everyDays(1).create()
   );
 
-  // 美股：台北 06:00（美股 05:00 收盤後 1 小時，含夏令時間緩衝）
+  // 美股：台北 10:00（冬令收盤後 5 小時、夏令 6 小時；晚到的股價較少，離下次開盤仍有 10 小時以上）
   ScriptApp.newTrigger('triggerUS')
-    .timeBased().atHour(6).nearMinute(0).everyDays(1).create();
+    .timeBased().atHour(10).nearMinute(0).everyDays(1).create();
 
   // 每月 1 日：股票清單更新（取代 GitHub 內建 schedule，避免 60 天無 commit 被停用）
   ScriptApp.newTrigger('triggerMonthlyTW')
@@ -121,7 +121,7 @@ function setupTriggers() {
   ScriptApp.newTrigger('triggerMonthlyUS')
     .timeBased().onMonthDay(1).atHour(9).nearMinute(30).create();
 
-  Logger.log('✅ 觸發器已建立：台股 15:05/16:05/17:05、美股 06:00、每月 1 日 09:00/09:30（台北時間）');
+  Logger.log('✅ 觸發器已建立：台股 15:05/16:05/17:05、美股 10:00、每月 1 日 09:00/09:30（台北時間）');
   ScriptApp.getProjectTriggers().forEach(t =>
     Logger.log(`  - ${t.getHandlerFunction()}`)
   );

@@ -24,6 +24,10 @@ from utils.objective_verifier import ObjectiveVerifier
 from utils.price_gap_filler import fill_price_gaps
 from utils.internal_split_detector import detect_and_fix_internal_splits
 from utils.price_merge import changed_rows, load_existing, merge_with_existing
+from utils.no_trade import filter_no_trade_rows
+
+US_PRICE_TABLE = "us_daily_price"
+US_NO_TRADE_TABLE = "us_price_no_trade"
 
 # 資料源回報的「最新交易日」與交易日曆最近交易日的最大容許落差（日曆天）。
 # 超過就判定資料源給了過期/異常資料，不予採信（台股 2026-07-14 曾被 FinMind 回 6/30 害到）。
@@ -201,6 +205,7 @@ class USDailyTask:
                     price_table="us_daily_price",
                     ref_stock="AAPL",
                     yf_suffix="",
+                    skip_no_trade=True,
                 )
                 result["gap_filled"] = gap_filled
             except Exception as e:
@@ -299,7 +304,7 @@ class USDailyTask:
         # 正常交易日應有 6000+ 筆，低於 MIN_PRICE_COUNT 筆視為殘缺需重新下載
         MIN_PRICE_COUNT = 6500
         MAX_RETRY = 3
-        existing_count = self.db.get_price_count_by_date(target_date)
+        existing_count = self.db.get_price_count_by_date(target_date) + self._no_trade_count(target_date)
         if existing_count >= MIN_PRICE_COUNT:
             logger.info(f"資料庫中已有 {target_date} 的股價資料 ({existing_count} 筆)，跳過下載")
             return existing_count
@@ -419,6 +424,20 @@ class USDailyTask:
 
         return today_count
 
+    def _no_trade_count(self, d: date) -> int:
+        """某日已記錄為「沒成交」的股票數（這些不寫入股價表，但算已下載過）"""
+        conn = sqlite3.connect(self.db.db_path)
+        try:
+            conn.execute(
+                f"CREATE TABLE IF NOT EXISTS {US_NO_TRADE_TABLE} ("
+                "stock_id TEXT NOT NULL, date TEXT NOT NULL, created_at TEXT, PRIMARY KEY (stock_id, date))"
+            )
+            return conn.execute(
+                f"SELECT COUNT(*) FROM {US_NO_TRADE_TABLE} WHERE date = ?", (d.isoformat(),)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
     def _save_prices(self, price_df: pd.DataFrame, target_date: date, prev_day: Optional[date]) -> None:
         """寫入下載的股價：當天照舊寫入；前一交易日比照台股校正規則
 
@@ -430,6 +449,11 @@ class USDailyTask:
             return
         day = pd.to_datetime(price_df["date"]).dt.date
         today_df = price_df[day != prev_day] if prev_day else price_df
+        if not today_df.empty:
+            # 當天沒成交（成交量 0）的不寫入，記到 us_price_no_trade（比照台股停牌處理）
+            today_df = filter_no_trade_rows(
+                self.db.db_path, today_df, price_table=US_PRICE_TABLE, table=US_NO_TRADE_TABLE
+            )
         if not today_df.empty:
             self.db.upsert_daily_price(today_df)
         if not prev_day:
@@ -610,7 +634,10 @@ class USDailyTask:
         conn.close()
         logger.info(f"已刪除 {len(adjusted_stocks)} 檔股票的舊資料")
 
-        # 寫入新的歷史資料
+        # 寫入新的歷史資料（沒成交的日子不寫入）
+        history_df = filter_no_trade_rows(
+            self.db.db_path, history_df, price_table=US_PRICE_TABLE, table=US_NO_TRADE_TABLE
+        )
         count = self.db.upsert_daily_price(history_df)
         logger.info(
             f"已重新下載並更新 {len(adjusted_stocks)} 檔股票的歷史資料 "
