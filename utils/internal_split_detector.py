@@ -43,6 +43,7 @@ def detect_and_fix_internal_splits(
     price_table: str = "us_daily_price",
     whitelist_table: str = "us_anomaly_whitelist",
     scan_days: int = 30,
+    target_date: Optional[date] = None,
 ) -> dict:
     """
     執行內部分割偵測
@@ -52,6 +53,9 @@ def detect_and_fix_internal_splits(
         price_table: 股價表名
         whitelist_table: 白名單表名
         scan_days: 掃描最近幾天的價格（預設 30 天）
+        target_date: 這次處理的交易日；重新下載的歷史會抓到這天為止（含）。
+            不可用執行當下的日期推算：GitHub runner 是 UTC，台灣早上 8 點前執行時
+            「今天」仍是交易日當天，yfinance 的 end 又不含當天，會漏掉交易日那筆。
 
     Returns:
         {
@@ -108,7 +112,7 @@ def detect_and_fix_internal_splits(
     added_to_whitelist = 0
     for a in to_process:
         try:
-            result = _refix_stock(conn, a, price_table, whitelist_table)
+            result = _refix_stock(conn, a, price_table, whitelist_table, target_date)
             if result == "fixed":
                 fixed += 1
             elif result == "whitelisted":
@@ -215,6 +219,7 @@ def _refix_stock(
     anomaly: dict,
     price_table: str,
     whitelist_table: str,
+    target_date: Optional[date] = None,
 ) -> str:
     """
     重新下載單一股票歷史，若仍有跳動則加入白名單
@@ -232,8 +237,16 @@ def _refix_stock(
         f"(ratio={anomaly['ratio']:.2f})"
     )
 
-    # 下載 365 天歷史
-    end_date = date.today()
+    # DB 目前這檔最新的日期：重新下載的資料必須涵蓋到這天，否則不覆蓋
+    db_last = conn.execute(
+        f"SELECT MAX(date) FROM {price_table} WHERE stock_id = ?", (stock_id,)
+    ).fetchone()[0]
+
+    # 下載 365 天歷史，抓到「這次處理的交易日」為止（yfinance 的 end 不含當天，所以 +1 天）
+    # 用交易日而不是跳動日：跳動可能在 30 天內任一天，覆蓋時會整檔重寫，
+    # 只抓到跳動日會把之後的資料刪掉。
+    last_day = target_date or (date.fromisoformat(str(db_last)[:10]) if db_last else date.today())
+    end_date = last_day + timedelta(days=1)
     start_date = end_date - timedelta(days=HISTORY_DAYS)
 
     try:
@@ -249,6 +262,14 @@ def _refix_stock(
 
     # 處理時區
     hist.index = hist.index.tz_localize(None)
+
+    new_last = hist.index.max().strftime("%Y-%m-%d")
+    if db_last and new_last < str(db_last)[:10]:
+        # 新資料比 DB 舊（例如 Yahoo 還沒更新到交易日），判斷不了也不能覆蓋，下次再處理
+        logger.warning(
+            f"    新下載資料只到 {new_last}，DB 已有 {str(db_last)[:10]}，不覆蓋、不加白名單"
+        )
+        return "failed"
 
     # 檢查新下載的資料中是否還有同樣的跳動
     new_close = hist["Close"]
