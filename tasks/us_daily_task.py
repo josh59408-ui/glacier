@@ -216,6 +216,7 @@ class USDailyTask:
                     price_table="us_daily_price",
                     whitelist_table="us_anomaly_whitelist",
                     scan_days=30,
+                    target_date=target_date,
                 )
                 result["internal_split_result"] = internal_result
             except Exception as e:
