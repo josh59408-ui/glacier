@@ -2,7 +2,8 @@
 name: US Daily Stock Screening
 
 on:
-  # 美股收盤後執行（台北 10:00 觸發，冬令收盤後 5 小時、夏令 6 小時）。改用外部觸發（Google Apps Script 定時打
+  # 美股收盤後執行（台北 06:00 觸發＝美東 17:00/夏令 18:00；美東 21:00 後 Yahoo 當天股價缺一半，勿改晚）。
+  # 改用外部觸發（Google Apps Script 定時打
   # workflow_dispatch）；GitHub 內建 schedule 實測延遲 2.7~13 小時且不穩定，已移除。
   # 手動 / 外部觸發
   workflow_dispatch:
