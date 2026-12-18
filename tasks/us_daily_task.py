@@ -3,6 +3,7 @@
 完全獨立於台股，使用獨立的資料庫和設定
 """
 import sqlite3
+import time
 from datetime import date, timedelta
 from typing import Optional
 
@@ -11,7 +12,7 @@ from loguru import logger
 
 from utils.us_sector import fill_missing_sectors
 
-from config.us_settings import get_us_client
+from config.us_settings import US_BATCH_SIZE, get_us_client
 from data.us_database import USSQLiteDatabase
 from calculators.us_vcp_filter import USVCPFilter, calculate_us_market_return
 from calculators.us_sanxian_filter import USSanxianFilter
@@ -32,6 +33,13 @@ US_NO_TRADE_TABLE = "us_price_no_trade"
 # 資料源回報的「最新交易日」與交易日曆最近交易日的最大容許落差（日曆天）。
 # 超過就判定資料源給了過期/異常資料，不予採信（台股 2026-07-14 曾被 FinMind 回 6/30 害到）。
 MAX_SOURCE_LAG_DAYS = 5
+
+# 股價重試的時間上限（從任務開始算，秒）。GitHub 這一步 150 分鐘會被強制中止
+# （2026-12-18 實際發生：重試等到一半被砍，清單沒產生），預估做不完的重試就不做，
+# 留 30 分鐘給分割偵測、篩選、重算前一交易日清單。
+PRICE_RETRY_DEADLINE_SEC = 120 * 60
+# 預估每批下載秒數（批次間隔 15 秒 + 下載約 1~2 秒；實測 15.8~16.6 秒）
+EST_SEC_PER_BATCH = 17
 
 
 class USDailyTask:
@@ -86,6 +94,8 @@ class USDailyTask:
         Returns:
             執行結果統計
         """
+        self._run_started = time.monotonic()
+
         # 自動模式（未指定日期）：問「資料源」最新交易日來決定要抓哪天，而非 date.today()。
         # 資料源自己知道臨時休市（沒交易就沒資料），也不受排程延遲影響。
         # 但資料源可能回過期/異常的日期（台股 2026-07-14 曾被 FinMind 截斷回 6/30），
@@ -348,6 +358,11 @@ class USDailyTask:
             return 0
 
         # 重試：如果筆數不足，找出缺失的股票重新下載
+        # - 某次重試補回 0 筆就停：2026-12-08~16 共 7 次排程，第 1 次重試都補回 0 筆，
+        #   第 2、3 次最多只再補回 4 筆，這些晚到的股價隔天「前一交易日校正」會補進並重算清單
+        # - 預估做不完就不做：避免整步被 GitHub 150 分鐘上限砍掉、清單沒產生
+        run_started = getattr(self, "_run_started", None) or time.monotonic()
+        retries_done = 0
         for retry in range(1, MAX_RETRY + 1):
             if today_count >= MIN_PRICE_COUNT:
                 break
@@ -363,12 +378,21 @@ class USDailyTask:
 
             # rate limit 需要較長恢復時間：第1次 5min，第2次 15min，第3次 15min
             wait_time = 300 if retry == 1 else 900
+            batches = -(-len(missing_ids) // max(US_BATCH_SIZE, 1))
+            est_finish = time.monotonic() - run_started + wait_time + batches * EST_SEC_PER_BATCH
+            if est_finish > PRICE_RETRY_DEADLINE_SEC:
+                logger.warning(
+                    f"股價不完整: {today_count} 筆，缺 {len(missing_ids)} 檔，"
+                    f"但重試 {retry} 預估要到任務開始後 {est_finish / 60:.0f} 分鐘才做完"
+                    f"（上限 {PRICE_RETRY_DEADLINE_SEC // 60} 分鐘），不再重試，用目前資料繼續篩選"
+                )
+                break
+
             logger.warning(
                 f"股價不完整: {today_count} 筆 (< {MIN_PRICE_COUNT})，"
                 f"缺 {len(missing_ids)} 檔，"
                 f"等待 {wait_time} 秒後重試 ({retry}/{MAX_RETRY})..."
             )
-            import time
             time.sleep(wait_time)
 
             retry_df = self.client.get_stock_price(
@@ -376,20 +400,25 @@ class USDailyTask:
                 end_date=target_date,
                 stock_ids=missing_ids
             )
+            retries_done = retry
 
+            retry_count = 0
             if not retry_df.empty:
                 self._save_prices(retry_df, target_date, prev_trading_day)
                 retry_count = len(retry_df[retry_df["date"] == target_date])
                 today_count += retry_count
                 # 合併到 price_df 供後續分割偵測用
                 price_df = pd.concat([price_df, retry_df], ignore_index=True)
-                logger.info(
-                    f"重試 {retry}: 補回 {retry_count} 筆，累計 {today_count} 筆"
-                )
+            logger.info(
+                f"重試 {retry}: 補回 {retry_count} 筆，累計 {today_count} 筆"
+            )
+            if retry_count == 0:
+                logger.info("這次重試補回 0 筆，再等也不會有，停止重試（晚到的隔天校正會補）")
+                break
 
         if today_count < MIN_PRICE_COUNT:
             logger.warning(
-                f"重試 {MAX_RETRY} 次後仍不完整: {today_count} 筆 < {MIN_PRICE_COUNT}"
+                f"重試 {retries_done} 次後仍不完整: {today_count} 筆 < {MIN_PRICE_COUNT}"
             )
 
         # 分割偵測：在 upsert 前先讀取 DB 中前一交易日的舊值
@@ -444,11 +473,18 @@ class USDailyTask:
         - 前一交易日：開高低收用新抓的、成交量取較大者、收盤價不同（分割等價格基準改變）的整筆不動
         - 前一交易日原本沒有、這次才抓到的股票（當天排程時 Yahoo 還沒有資料）直接寫入
         - 有變動或新寫入的股票記到 self._prev_changed，之後重算前一交易日的清單
+        - 其他日期一律不寫：Yahoo 偶爾多回更早一天（2026-12-18 回了 51 筆 12/15），
+          以前會被當成「當天」直接覆蓋舊資料
         """
         if price_df.empty:
             return
         day = pd.to_datetime(price_df["date"]).dt.date
-        today_df = price_df[day != prev_day] if prev_day else price_df
+        other = ~day.isin([d for d in (target_date, prev_day) if d])
+        if other.any():
+            logger.info(
+                f"下載結果含 {int(other.sum())} 筆非 {target_date}/{prev_day} 的資料，不寫入"
+            )
+        today_df = price_df[day == target_date]
         if not today_df.empty:
             # 當天沒成交（成交量 0）的不寫入，記到 us_price_no_trade（比照台股停牌處理）
             today_df = filter_no_trade_rows(
