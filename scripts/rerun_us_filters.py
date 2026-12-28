@@ -6,6 +6,7 @@
 
     python scripts/rerun_us_filters.py --date 2026-12-15
     python scripts/rerun_us_filters.py --date 2026-12-15 --only SPWH   # 只改這些股票，其餘維持原樣
+    python scripts/rerun_us_filters.py --date 2026-12-17 --date 2026-12-18 --types vcp --refresh-index
 """
 import argparse
 import sqlite3
@@ -50,16 +51,44 @@ def restore_others(db_path: str, d: str, only: set, saved: list, cols: list) -> 
     conn.close()
 
 
+def restore_types(db_path: str, d: str, types: set, saved: list, cols: list) -> None:
+    """--types 時：沒指定的清單類型，結果還原成重算前的樣子"""
+    conn = sqlite3.connect(db_path)
+    marks = ",".join("?" * len(types))
+    conn.execute(
+        f"DELETE FROM us_filter_result WHERE filter_date = ? AND filter_type NOT IN ({marks})",
+        (d, *sorted(types)),
+    )
+    keep = [c for c in cols if c != "id"]
+    idx = [cols.index(c) for c in keep]
+    conn.executemany(
+        f"INSERT INTO us_filter_result ({','.join(keep)}) VALUES ({','.join('?' * len(keep))})",
+        [[r[i] for i in idx] for r in saved if r[cols.index("filter_type")] not in types],
+    )
+    conn.commit()
+    conn.close()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--date", required=True, action="append", help="可重複指定多天")
     ap.add_argument("--only", help="只改這些股票（逗號分隔），其餘股票的結果維持原樣")
+    ap.add_argument("--types", help="只改這些清單（vcp,sanxian,volume_surge），其餘維持原樣")
+    ap.add_argument("--refresh-index", action="store_true", help="重算前先重抓大盤指數並覆蓋")
     a = ap.parse_args()
+    types = {x.strip() for x in a.types.split(",")} if a.types else None
+    if types and not types <= set(TYPES):
+        ap.error(f"--types 只能是 {TYPES}")
     only = {x.strip().upper() for x in a.only.split(",")} if a.only else None
 
     task = USDailyTask()
     db_path = task.db.db_path
     total = Counter()
+    if a.refresh_index:
+        last = max(date.fromisoformat(d) for d in a.date)
+        if not task._fetch_and_save_market_index(last):
+            logger.error(f"抓不到 {last} 的大盤指數，停止重算")
+            return 1
     for d in a.date:
         target = date.fromisoformat(d)
         before = snapshot(db_path, d)
@@ -71,6 +100,8 @@ def main() -> int:
         vcp, sanxian, vol, mr = task._run_filters(target)
         if only:
             restore_others(db_path, d, only, saved, cols)
+        if types:
+            restore_types(db_path, d, types, saved, cols)
         after = snapshot(db_path, d)
         logger.info(f"{d}: 重算結果 VCP {len(vcp)}、三線 {len(sanxian)}、量大 {len(vol)}，S&P 20 日 {mr:.2%}"
                     + (f"（只套用 {','.join(sorted(only))}）" if only else ""))

@@ -307,35 +307,24 @@ class USStockClientFree(USStockClientBase):
                 logger.warning("無法取得 S&P 500 指數資料")
                 return pd.DataFrame()
 
+            sp500_data = sp500_data.dropna(subset=["Close"])
             result_df = pd.DataFrame({
                 "date": sp500_data.index.date,
                 "sp500": sp500_data["Close"].values,
             })
 
-            # 嘗試取得其他指數（可選）
-            try:
-                # 道瓊指數
-                dji = yf.Ticker("^DJI")
-                dji_data = dji.history(
-                    start=start_date.isoformat(),
-                    end=(end_date + timedelta(days=1)).isoformat()
-                )
-                if not dji_data.empty:
-                    result_df["dow_jones"] = dji_data["Close"].values[:len(result_df)]
-            except Exception:
-                pass
-
-            try:
-                # NASDAQ 指數
-                nasdaq = yf.Ticker("^IXIC")
-                nasdaq_data = nasdaq.history(
-                    start=start_date.isoformat(),
-                    end=(end_date + timedelta(days=1)).isoformat()
-                )
-                if not nasdaq_data.empty:
-                    result_df["nasdaq"] = nasdaq_data["Close"].values[:len(result_df)]
-            except Exception:
-                pass
+            # 嘗試取得其他指數（可選），依日期對齊（缺天時不可按順序貼上）
+            for column, symbol in (("dow_jones", "^DJI"), ("nasdaq", "^IXIC")):
+                try:
+                    data = yf.Ticker(symbol).history(
+                        start=start_date.isoformat(),
+                        end=(end_date + timedelta(days=1)).isoformat()
+                    )
+                    if not data.empty:
+                        closes = dict(zip(data.index.date, data["Close"].values))
+                        result_df[column] = result_df["date"].map(closes)
+                except Exception:
+                    pass
 
             self._total_requests += 1
             logger.info(f"取得 {len(result_df)} 筆大盤指數資料")

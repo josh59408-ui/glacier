@@ -1,16 +1,25 @@
-# 用 DB 現有股價重算指定日期的美股清單（不抓股價、不寫 Sheet）
+# 用 DB 現有股價重算指定日期的美股清單（不抓股價、不寫 Sheet；可先重抓大盤指數）
 name: Rerun US Filters For Date
 
 on:
   workflow_dispatch:
     inputs:
       date:
-        description: '要重算的日期 (YYYY-MM-DD)'
+        description: '要重算的日期 (YYYY-MM-DD，多天用逗號分隔)'
         required: true
       only:
         description: '只改這些股票（逗號分隔，留空＝全部）'
         required: false
         default: ''
+      types:
+        description: '只改這些清單（vcp,sanxian,volume_surge，留空＝全部）'
+        required: false
+        default: ''
+      refresh_index:
+        description: '重算前先重抓 S&P 500 指數'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: us-db-write
@@ -51,12 +60,15 @@ jobs:
         env:
           DATE: ${{ github.event.inputs.date }}
           ONLY: ${{ github.event.inputs.only }}
+          TYPES: ${{ github.event.inputs.types }}
+          REFRESH: ${{ github.event.inputs.refresh_index }}
         run: |
-          if [ -n "$ONLY" ]; then
-            python scripts/rerun_us_filters.py --date "$DATE" --only "$ONLY"
-          else
-            python scripts/rerun_us_filters.py --date "$DATE"
-          fi
+          args=()
+          for d in ${DATE//,/ }; do args+=(--date "$d"); done
+          if [ -n "$ONLY" ]; then args+=(--only "$ONLY"); fi
+          if [ -n "$TYPES" ]; then args+=(--types "$TYPES"); fi
+          if [ "$REFRESH" == "true" ]; then args+=(--refresh-index); fi
+          python scripts/rerun_us_filters.py "${args[@]}"
 
       - name: Verify
         env:
@@ -65,11 +77,11 @@ jobs:
           python - <<'PY'
           import os, sqlite3
           c = sqlite3.connect('data/zf_trend_us.db')
-          d = os.environ['DATE']
-          n = {t: c.execute("SELECT COUNT(*) FROM us_filter_result WHERE filter_date=? AND filter_type=?", (d, t)).fetchone()[0] for t in ('vcp', 'sanxian', 'volume_surge')}
-          print(d, n)
-          if n['vcp'] < 50 or n['sanxian'] < 10:
-              raise SystemExit('❌ 驗證失敗，不上傳')
+          for d in os.environ['DATE'].replace(',', ' ').split():
+              n = {t: c.execute("SELECT COUNT(*) FROM us_filter_result WHERE filter_date=? AND filter_type=?", (d, t)).fetchone()[0] for t in ('vcp', 'sanxian', 'volume_surge')}
+              print(d, n)
+              if n['vcp'] < 50 or n['sanxian'] < 10:
+                  raise SystemExit(f'❌ {d} 驗證失敗，不上傳')
           print('✅ 驗證通過')
           PY
 
