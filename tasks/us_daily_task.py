@@ -28,6 +28,8 @@ from utils.price_merge import changed_rows, load_existing, merge_with_existing
 from utils.no_trade import filter_no_trade_rows
 
 US_PRICE_TABLE = "us_daily_price"
+# 每次重抓大盤指數的天數（日曆天，需涵蓋 20 個交易日以上）
+MARKET_INDEX_REFRESH_DAYS = 45
 US_NO_TRADE_TABLE = "us_price_no_trade"
 
 # 資料源回報的「最新交易日」與交易日曆最近交易日的最大容許落差（日曆天）。
@@ -549,25 +551,36 @@ class USDailyTask:
         return {"date": prev.isoformat(), "added": [list(x) for x in added], "removed": [list(x) for x in removed]}
 
     def _fetch_and_save_market_index(self, target_date: date) -> int:
-        """取得並儲存美股大盤指數
+        """取得並儲存美股大盤指數（每次重抓近 MARKET_INDEX_REFRESH_DAYS 天並覆蓋）
 
-        如果資料庫中已有該日期的資料，則跳過下載以避免 API 速率限制
+        只抓當天、有資料就跳過的舊作法，缺的那天永遠補不回來、盤中值也不會更正；
+        而大盤 20 日漲幅是「往前數 20 筆」，少一天就整個錯位（2026-12-17 實際發生）。
+
+        Returns:
+            target_date 有指數資料時回傳寫入筆數，否則 0
         """
-        # 先檢查資料庫中是否已有該日期的資料
-        existing_df = self.db.get_market_index(target_date, target_date)
-        if not existing_df.empty:
-            logger.info(f"資料庫中已有 {target_date} 的大盤指數資料，跳過下載")
-            return len(existing_df)
+        start_date = target_date - timedelta(days=MARKET_INDEX_REFRESH_DAYS)
+        logger.info(f"取得美股大盤指數 (S&P 500): {start_date} ~ {target_date}")
 
-        logger.info("取得美股大盤指數 (S&P 500)...")
-
-        market_df = self.client.get_market_index(target_date)
+        market_df = self.client.get_market_index(start_date, target_date)
 
         if market_df.empty:
-            logger.warning("無美股大盤指數資料")
-            return 0
+            logger.warning("無美股大盤指數資料，沿用資料庫既有值")
+            return len(self.db.get_market_index(target_date, target_date))
+
+        # 這次沒抓到的欄位（道瓊／那斯達克偶爾失敗）保留資料庫原值，不洗成空白
+        existing = self.db.get_market_index(start_date, target_date)
+        if not existing.empty:
+            cols = ["sp500", "dow_jones", "nasdaq"]
+            existing["date"] = pd.to_datetime(existing["date"]).dt.date
+            old = existing.set_index("date")[cols].astype(float)
+            new = market_df.set_index("date").reindex(columns=cols).astype(float)
+            market_df = new.combine_first(old).rename_axis("date").reset_index()
 
         count = self.db.upsert_market_index(market_df)
+        if not (market_df["date"] == target_date).any():
+            logger.warning(f"大盤指數缺 {target_date}，下次執行會再補")
+            return 0
         return count
 
     def _detect_and_refresh_splits(self, target_date: date) -> int:
