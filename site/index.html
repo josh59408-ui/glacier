@@ -447,6 +447,27 @@
 
     .industry-text { font-size: 12px; color: var(--text-dim); }
 
+    /* 產業標籤：可點，點了只看同標籤的股票 */
+    .ind-tags { display: inline-flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
+    .ind-tag {
+      font-family: inherit; font-size: 11.5px; line-height: 1.5; padding: 1px 7px; border-radius: 5px;
+      border: 1px solid var(--border); background: transparent; color: var(--text-mid);
+      white-space: nowrap; cursor: pointer; transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .ind-tag.main { background: rgba(12, 36, 67, 0.07); color: var(--navy); font-weight: 600; }
+    .ind-tag:hover { border-color: var(--gold); background: rgba(176, 151, 101, 0.16); }
+    .ind-tag.active { background: var(--navy); border-color: var(--navy); color: #fff; }
+    .ind-tag:focus-visible { outline: 2px solid var(--gold); outline-offset: 1px; }
+
+    /* 當天族群檔數列 */
+    .group-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 12px; }
+    .group-bar .filter-label { margin-right: 2px; }
+    .group-bar .ind-tag { font-size: 12px; padding: 4px 10px; background: var(--surface); }
+    .group-bar .ind-tag b { margin-left: 5px; font-variant-numeric: tabular-nums; color: var(--gold-deep); }
+    .group-bar .ind-tag.active { background: var(--navy); }
+    .group-bar .ind-tag.active b { color: #fff; }
+    .group-bar .clear-sort-btn { margin-left: 0; }
+
     /* Section header (date mode) */
     .section-header {
       display: flex; align-items: center; justify-content: space-between;
@@ -537,6 +558,11 @@
     .sheet-cell.c-name { font-weight: 500; color: var(--text); white-space: nowrap; text-overflow: ellipsis; }
     .sheet-cell.c-industry { font-size: 12px; color: var(--text-dim); white-space: nowrap; text-overflow: ellipsis; }
     .sheet-cell.sheet-tags { flex-wrap: wrap; gap: 4px; }
+    /* 台股有標籤 chip：產業欄加寬、類型欄收窄 */
+    .sheet.has-tags { --sheet-minw: 700px; }
+    html.hide-linkcol .sheet.has-tags .sheet-head, html.hide-linkcol .sheet.has-tags .sheet-row {
+      grid-template-columns: var(--sheet-cols, 58px 70px minmax(94px, 0.8fr) minmax(134px, 1fr) minmax(218px, 1.9fr) 96px);
+    }
     /* 連結欄：置中的可點圖示（有自訂連結才顯示） */
     .sheet-cell.c-link { justify-content: center; overflow: visible; }
     .sheet-head .c-link-head { justify-content: center; }
@@ -700,6 +726,21 @@
 
       .tag { white-space: nowrap; font-size: 10px; padding: 2px 6px; }
       .new-old-label { font-size: 10px; padding: 1px 6px; }
+
+      /* 台股有標籤 chip：手機改兩行（第二行放產業標籤），不用左右滑 */
+      .sheet.has-tags { --sheet-minw: 0px !important; }
+      html.hide-linkcol .sheet.has-tags .sheet-head, html.hide-linkcol .sheet.has-tags .sheet-row {
+        grid-template-columns: 42px 54px minmax(0, 1fr) 86px 74px; min-width: 0;
+      }
+      .sheet.has-tags .sheet-head > span { padding: 7px 8px; }
+      .sheet.has-tags .sheet-cell { padding: 8px 6px 4px 8px; border-right: none; }
+      .sheet.has-tags .sheet-head > span { border-right: none; }
+      .sheet.has-tags .sheet-head > [data-sf="industry"], .sheet.has-tags .sheet-cell.c-industry {
+        grid-row: 2; grid-column: 2 / -1; padding: 0 8px 8px;
+      }
+      .sheet.has-tags .market-row .market-label { grid-column: 1 / 5; }
+      .sheet.has-tags .col-resizer { display: none; }
+      .ind-tag { padding: 3px 8px; }
     }
     /* === 匯出教學 Modal === */
     .modal-overlay {
@@ -970,6 +1011,9 @@
     const sortDefaultDir = sf => (sf === 'industry' ? 'asc' : 'desc');
     const isDefaultSort = () => sortChain.length === 1 && sortChain[0].field === 'newold' && sortChain[0].dir === 'desc';
     function resetSort() { sortChain = [{ field: 'newold', dir: 'desc' }]; triggerCurrentSearch(); }
+    let activeTag = null;        // 目前點選的產業標籤（只看同標籤的股票）；null=不篩選
+    let groupBarOpen = false;    // 族群列是否展開全部
+    const GROUP_BAR_TOP = 12;    // 族群列預設顯示幾個
     let loadingMonths = new Set();
     let currentVisibleStocks = [];  // 目前畫面上的股票 [{stock_id, market}, ...]
 
@@ -1193,12 +1237,12 @@
           ? `近期 <strong>${merged.length}</strong> 天（共 ${stock.totalMonths} 月）`
           : `出現 <strong>${merged.length}</strong> 天`;
 
-        return `<div class="stock-card" onclick="if(!event.target.closest('.load-more-btn'))this.classList.toggle('open')">
+        return `<div class="stock-card" onclick="if(!event.target.closest('.load-more-btn, .ind-tag'))this.classList.toggle('open')">
           <div class="stock-header">
             <div class="stock-info">
               <span class="stock-id">${escapeHtml(stock.stock_id)}</span>
               <span class="stock-name">${escapeHtml(stock.stock_name)}</span>
-              <span class="industry-text">${escapeHtml(stock.industry)}</span>
+              ${renderIndustry(stock.stock_id, stock.industry)}
             </div>
             <div class="appearance-count">${countLabel}</div>
           </div>
@@ -1306,7 +1350,16 @@
         // VCP 與三線皆有 20 日漲幅（同股同日值相同）
         if (e.return_20d != null) s.return_20d = e.return_20d;
       }
-      const merged = Object.values(stockMap);
+      const allMerged = Object.values(stockMap);
+      const groupBar = renderGroupBar(allMerged);
+      const merged = activeTag ? allMerged.filter(s => stockTags(s.stock_id).includes(activeTag)) : allMerged;
+      if (merged.length === 0) {
+        currentVisibleStocks = [];
+        document.getElementById('content').innerHTML = `<div class="results">
+          <div class="section-header"><div class="section-title"><span>${dateStr}</span></div></div>${groupBar}
+          <div class="empty-state"><p>${dateStr} 的清單沒有「${escapeHtml(activeTag)}」的股票</p></div></div>`;
+        return;
+      }
       // New/old：同類型比較（VCP 比 VCP、三線比三線），與 Google Sheet 一致
       const recentByType = getRecentStockIdsByType(dateStr);
       for (const s of merged) {
@@ -1332,7 +1385,7 @@
         <div class="section-count">
           共 ${merged.length} 檔（${newOldEligible.length > 0 ? `新 ${newCount} / 舊 ${oldCount} / ` : ''}強勢 ${strongCount} / 新高 ${newHighCount} / 三線開花 ${sanxianCount}${volsurgeCount > 0 ? ` / 量大強漲 ${volsurgeCount}` : ''}${bothCount > 0 ? ` / 同時上榜 ${bothCount}` : ''}）
         </div>
-      </div>`;
+      </div>${groupBar}`;
       const rowArr = merged.map(s => renderDateStockRow(s));
       // 大盤基準列：只在「新舊=主排序①」時顯示，插在新/舊交界；其他排序時移除
       if (sortChain[0].field === 'newold' && merged.length > 0) {
@@ -1350,7 +1403,8 @@
         rowArr.splice(at, 0, renderMarketRow(marketReturn, marketLabel));
       }
       const rows = rowArr.join('');
-      html += `<div class="sheet"><div class="sheet-scroll">
+      const hasTags = merged.some(s => stockTags(s.stock_id).length > 0);
+      html += `<div class="sheet${hasTags ? ' has-tags' : ''}"><div class="sheet-scroll">
         <div class="sheet-head">${renderSortHeader()}</div>
         ${rows}
       </div></div>`;
@@ -1446,6 +1500,35 @@
       });
     }
 
+    // === 產業標籤（台股自訂標籤；美股與沒有標籤的股票顯示原產業文字）===
+    function stockTags(stockId) {
+      const st = INDEX.stocks[stockId];
+      return (st && st.tg) || [];
+    }
+    function renderTagBtn(tag, cls, countHtml = '') {
+      const on = tag === activeTag;
+      return `<button type="button" class="ind-tag ${cls}${on ? ' active' : ''}" data-tag="${escapeHtml(tag)}" aria-pressed="${on}" title="${on ? '取消篩選' : '只看當天的「' + escapeHtml(tag) + '」'}">${escapeHtml(tag)}${countHtml}</button>`;
+    }
+    function renderIndustry(stockId, industry) {
+      const tags = stockTags(stockId);
+      if (!tags.length) return `<span class="industry-text">${escapeHtml(industry)}</span>`;
+      return `<span class="ind-tags">${tags.map((t, i) => renderTagBtn(t, i === 0 ? 'main' : '')).join('')}</span>`;
+    }
+    // 當天族群檔數：任一標籤相同就算，2 檔以上才列
+    function renderGroupBar(stocks) {
+      const count = new Map();
+      for (const s of stocks) for (const t of stockTags(s.stock_id)) count.set(t, (count.get(t) || 0) + 1);
+      if (count.size === 0) return '';
+      const groups = [...count].filter(([, n]) => n >= 2)
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-Hant'));
+      let shown = groupBarOpen ? groups : groups.slice(0, GROUP_BAR_TOP);
+      if (activeTag && !shown.some(([t]) => t === activeTag)) shown = [[activeTag, count.get(activeTag) || 0], ...shown];
+      const more = groups.length > GROUP_BAR_TOP
+        ? `<button type="button" class="clear-sort-btn" data-group-more>${groupBarOpen ? '收合' : `全部 ${groups.length} 個族群`}</button>` : '';
+      const clear = activeTag ? `<button type="button" class="clear-sort-btn" data-tag-clear>清除標籤 &#10005;</button>` : '';
+      return `<div class="group-bar"><span class="filter-label">族群</span>${shown.map(([t, n]) => renderTagBtn(t, '', `<b>${n}</b>`)).join('')}${more}${clear}</div>`;
+    }
+
     function renderDateStockRow(s) {
       const tags = buildTags(s);
       // 量大強漲不比新舊：若這檔沒有 vcp/三線類型（純量大強漲）→ 新舊欄顯示「-」
@@ -1471,7 +1554,7 @@
         <span class="sheet-cell"><span class="stock-id">${escapeHtml(s.stock_id)}</span></span>
         <span class="sheet-cell c-name">${escapeHtml(s.stock_name)}</span>
         <span class="sheet-cell sheet-tags">${tags}</span>
-        <span class="sheet-cell c-industry">${escapeHtml(s.industry)}</span>
+        <span class="sheet-cell c-industry">${renderIndustry(s.stock_id, s.industry)}</span>
         ${numCell(s.return_20d)}
         <span class="sheet-cell c-link">${s.link ? `<a class="link-btn" href="${escapeHtml(s.link)}" target="_blank" rel="noopener" onclick="event.stopPropagation()" title="開啟連結">&#128279;</a>` : ''}</span>
       </div>`;
@@ -1857,6 +1940,8 @@
         document.querySelectorAll('.market-tab').forEach(t => t.classList.remove('active'));
         tab.classList.add('active');
         activeFilters.market = tab.dataset.market;
+        activeTag = null;
+        sheetColsOverride = null;  // 台股與美股欄寬不同，切換時回預設
         triggerCurrentSearch();
       });
     });
@@ -1899,8 +1984,30 @@
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
     document.addEventListener('click', (e) => {
+      if (e.target.closest('.ind-tag')) return;  // 點標籤＝篩選，不跳個股
       const row = e.target.closest('.sheet-row[data-sid]');
       if (row) goToStockHistory(row.dataset.sid);
+    });
+    // 點產業標籤 → 只看同標籤的股票；再點一次取消。在「搜尋股票」點標籤會切回日期清單
+    document.addEventListener('click', (e) => {
+      const tagBtn = e.target.closest('.ind-tag');
+      if (tagBtn) {
+        const tag = tagBtn.dataset.tag;
+        if (currentMode === 'stock') {
+          activeTag = tag;
+          document.querySelector('.mode-tab[data-mode="date"]').click();
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        } else {
+          activeTag = (activeTag === tag) ? null : tag;
+          triggerCurrentSearch();
+        }
+      } else if (e.target.closest('[data-tag-clear]')) {
+        activeTag = null;
+        triggerCurrentSearch();
+      } else if (e.target.closest('[data-group-more]')) {
+        groupBarOpen = !groupBarOpen;
+        triggerCurrentSearch();
+      }
     });
     // 點欄位標題排序：連續點擊疊加（最多2層）、再點同欄 升↔降↔移除（避開拖曳把手）
     document.addEventListener('click', (e) => {
