@@ -12,10 +12,12 @@
     date → d, type → t (vcp/sx)
     is_strong → s, is_new_high → h
     return_20d → r（VCP 與三線皆用；gap_ratio → g 已停用）
+    自訂產業標籤 → tg（只有台股，來源 config/tw_industry_tags.csv）
 
 用法：
     python scripts/export_to_json_v2.py
 """
+import csv
 import json
 import math
 import os
@@ -31,6 +33,7 @@ sys.path.insert(0, str(BASE_DIR))
 OUTPUT_DIR = BASE_DIR / "site" / "data"
 MONTHS_DIR = OUTPUT_DIR / "months"
 IND_DIR = OUTPUT_DIR / "indicators"
+TW_TAGS_CSV = BASE_DIR / "config" / "tw_industry_tags.csv"
 
 
 def safe_round(value, digits=2):
@@ -216,6 +219,26 @@ def query_custom_overrides(db_path, table):
     return out
 
 
+def load_tw_tags(path=TW_TAGS_CSV):
+    """讀取台股自訂產業標籤（使用者試算表「個股產業標籤」的匯入檔）
+
+    只在匯出網站時套用，不寫入資料庫；刪掉檔案就回到原本的產業別。
+
+    Returns:
+        { stock_id: [主產業, 標籤2, 標籤3] }  只含有標籤的股
+    """
+    if not os.path.exists(path):
+        return {}
+    out = {}
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f):
+            tags = [(row.get(c) or "").strip() for c in ("標籤1", "標籤2", "標籤3")]
+            tags = list(dict.fromkeys(t for t in tags if t))
+            if tags:
+                out[row["代號"].strip()] = tags
+    return out
+
+
 def main():
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     MONTHS_DIR.mkdir(parents=True, exist_ok=True)
@@ -283,6 +306,19 @@ def main():
         override_count += 1
     if override_count:
         print(f"✅ 套用自訂覆蓋: {override_count} 檔")
+
+    # === 套用台股自訂產業標籤（優先於上面的產業別；沒有標籤的股票維持原產業別）===
+    tw_tags = load_tw_tags()
+    no_tag = []
+    for sid, info in stocks.items():
+        if info["m"] != "tw":
+            continue
+        if sid in tw_tags:
+            info["tg"] = tw_tags[sid]
+            info["i"] = " · ".join(tw_tags[sid])
+        else:
+            no_tag.append(sid)
+    print(f"✅ 套用台股產業標籤: {sum('tg' in s for s in stocks.values())} 檔，沒有標籤 {len(no_tag)} 檔 {sorted(no_tag)[:30]}")
 
     # === 2. 按月份拆分結果 ===
     months_data = defaultdict(list)
